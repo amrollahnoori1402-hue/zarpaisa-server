@@ -45,20 +45,19 @@ async function sendTelegram(env,method,payload) {
     method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
   });
   const d=await r.json().catch(()=>({ok:false}));
-  if(!r.ok||!d.ok) throw new Error("Telegram request failed");
+  if(!r.ok||!d.ok) throw new Error("Telegram request failed: " + (d.description || r.status));
   return d;
 }
 async function adminNotify(env,text,markup) {
   if(!env.ADMIN_CHAT_ID) return;
   await sendTelegram(env,"sendMessage",{chat_id:env.ADMIN_CHAT_ID,text, ...(markup?{reply_markup:markup}:{})});
 }
-async function adminNotifyPhoto(env,key,caption,markup) {
+async function adminNotifyPhoto(env,key,caption) {
   if(!env.ADMIN_CHAT_ID || !env.KYC_BUCKET || !key) return false;
   const obj=await env.KYC_BUCKET.get(key); if(!obj) return false;
   const form=new FormData(); form.set("chat_id",String(env.ADMIN_CHAT_ID));
   form.set("caption",caption.slice(0,1000));
   form.set("photo",new File([await obj.arrayBuffer()],"user-photo.jpg",{type:obj.httpMetadata?.contentType||"image/jpeg"}));
-  if(markup) form.set("reply_markup",JSON.stringify(markup));
   const r=await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendPhoto`,{method:"POST",body:form});
   const d=await r.json().catch(()=>({ok:false})); if(!r.ok||!d.ok) throw new Error("Telegram photo failed");
   return d.result?.message_id||true;
@@ -89,26 +88,16 @@ export default {
     if(env.WEBHOOK_SECRET&&secret!==env.WEBHOOK_SECRET) return reply({error:"Unauthorized"},401);
     const update=await request.json().catch(()=>({}));
     const cb=update.callback_query;
-    if(cb?.data?.startsWith("member:") || cb?.data?.startsWith("kyc:")) {
+    if(cb?.data?.startsWith("member:")) {
+      const [,decision,userId]=cb.data.split(":");
       if(String(cb.from?.id)!==String(env.ADMIN_TELEGRAM_USER_ID||"")) {
         await sendTelegram(env,"answerCallbackQuery",{callback_query_id:cb.id,text:"دسترسی ندارید."});
         return reply({ok:true});
       }
-      const [kind,decision,recordId]=cb.data.split(":");
       const status=decision==="approve"?"approved":"rejected";
-      const now=Date.now();
-      if(kind==="member") {
-        await env.DB.prepare("UPDATE users SET status=?,updated_at=? WHERE id=? AND status='pending'").bind(status,now,recordId).run();
-        await env.DB.prepare("INSERT INTO notifications (user_id,title,message,created_at) VALUES (?,?,?,?)")
-         .bind(recordId,"وضعیت عضویت",status==="approved"?"عضویت شما تأیید شد.":"درخواست عضویت شما رد شد.",now).run();
-      } else {
-        const submission=await env.DB.prepare("SELECT user_id FROM kyc_submissions WHERE id=? AND status='pending'").bind(recordId).first();
-        if(submission) {
-          await env.DB.prepare("UPDATE kyc_submissions SET status=? WHERE id=? AND status='pending'").bind(status,recordId).run();
-          await env.DB.prepare("INSERT INTO notifications (user_id,title,message,created_at) VALUES (?,?,?,?)")
-           .bind(submission.user_id,"وضعیت احراز هویت",status==="approved"?"مدارک احراز هویت شما تأیید شد.":"مدارک احراز هویت شما تأیید نشد.",now).run();
-        }
-      }
+      await env.DB.prepare("UPDATE users SET status=?,updated_at=? WHERE id=? AND status='pending'").bind(status,Date.now(),userId).run();
+      await env.DB.prepare("INSERT INTO notifications (user_id,title,message,created_at) VALUES (?,?,?,?)")
+       .bind(userId,"وضعیت عضویت",status==="approved"?"عضویت شما تأیید شد.":"درخواست عضویت شما رد شد.",Date.now()).run();
       await sendTelegram(env,"answerCallbackQuery",{callback_query_id:cb.id,text:"ثبت شد."});
       await sendTelegram(env,"editMessageReplyMarkup",{chat_id:cb.message.chat.id,message_id:cb.message.message_id,reply_markup:{inline_keyboard:[]}});
       return reply({ok:true});
@@ -175,11 +164,7 @@ export default {
     return reply({ok:true},200,{...headers,"Set-Cookie":cookie("",0)});
    }
    const user=await requireUser(request,env);
-   if(path==="/me"&&request.method==="GET") {
-    if(!user) return reply({user:null},200,headers);
-    const kyc=await env.DB.prepare("SELECT status FROM kyc_submissions WHERE user_id=? ORDER BY created_at DESC LIMIT 1").bind(user.id).first();
-    return reply({user:{id:user.id,name:user.name,email:user.email,phone:user.phone,status:user.status,createdAt:user.created_at,hasProfilePhoto:!!user.profile_photo_key,kycStatus:kyc?.status||"not_submitted"}},200,headers);
-   }
+   if(path==="/me"&&request.method==="GET") return reply({user:user?{id:user.id,name:user.name,email:user.email,phone:user.phone,status:user.status,createdAt:user.created_at,hasProfilePhoto:!!user.profile_photo_key}:null},200,headers);
    if(path==="/me/avatar"&&request.method==="GET") {
     if(!user || !user.profile_photo_key || !env.KYC_BUCKET) return new Response(null,{status:404,headers});
     const obj=await env.KYC_BUCKET.get(user.profile_photo_key); if(!obj) return new Response(null,{status:404,headers});
@@ -187,12 +172,11 @@ export default {
    }
    if(!user) return reply({error:"ابتدا وارد حساب شوید."},401,headers);
    if(path==="/notifications"&&request.method==="GET") {
-    const rows=await env.DB.prepare("SELECT id,title,message,created_at AS createdAt,read_at AS readAt FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50").bind(user.id).all();
-    const unread=await env.DB.prepare("SELECT COUNT(*) AS count FROM notifications WHERE user_id=? AND read_at IS NULL").bind(user.id).first();
-    return reply({notifications:rows.results||[],unreadCount:Number(unread?.count||0)},200,headers);
+    const rows=await env.DB.prepare("SELECT id,title,message,created_at,read_at FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50").bind(user.id).all();
+    return reply({notifications:rows.results||[]},200,headers);
    }
    if(path==="/points"&&request.method==="GET") {
-    const rows=await env.DB.prepare("SELECT points,reason AS title,created_at AS date FROM points WHERE user_id=? ORDER BY id DESC LIMIT 50").bind(user.id).all();
+    const rows=await env.DB.prepare("SELECT points,reason,created_at FROM points WHERE user_id=? ORDER BY id DESC LIMIT 50").bind(user.id).all();
     const total=(rows.results||[]).reduce((a,x)=>a+Number(x.points||0),0);
     return reply({total,history:rows.results||[]},200,headers);
    }
@@ -240,14 +224,7 @@ export default {
     await env.KYC_BUCKET.put(key2,back.stream(),{httpMetadata:{contentType:back.type}});
     await env.DB.prepare("INSERT INTO kyc_submissions(id,user_id,legal_name,document_number,front_key,back_key,status,created_at) VALUES(?,?,?,?,?,?,?,?)")
       .bind(id,user.id,legalName,docNo,key1,key2,"pending",Date.now()).run();
-    const kycCaption=`درخواست احراز هویت نکس‌وانتا\nکاربر: ${user.name}\nشناسه کاربر: ${user.id}\nنام مطابق مدرک: ${legalName}\nشماره مدرک: ${docNo}\nشناسه پرونده: ${id}`;
-    const kycButtons={inline_keyboard:[[{text:"تأیید احراز هویت",callback_data:`kyc:approve:${id}`},{text:"رد احراز هویت",callback_data:`kyc:reject:${id}`}]]};
-    if(env.ADMIN_CHAT_ID && env.BOT_TOKEN) {
-      await adminNotifyPhoto(env,key1,kycCaption,kycButtons);
-      await adminNotifyPhoto(env,key2,`پشت مدرک هویتی کاربر ${user.name}`);
-    } else {
-      await adminNotify(env,kycCaption);
-    }
+    await adminNotify(env,`درخواست احراز هویت جدید\nکاربر: ${user.name}\nشناسه: ${user.id}\nشناسه پرونده: ${id}\nمدارک در فضای خصوصی ذخیره شد.`);
     return reply({ok:true,status:"pending"},201,headers);
    }
    if(path.startsWith("/requests/")&&request.method==="POST") {
@@ -264,7 +241,7 @@ export default {
    }
    return reply({error:"Not found"},404,headers);
   } catch(err) {
-   return reply({error:"خطای داخلی سرور؛ لطفاً بعداً دوباره تلاش کنید."},500,headers);
+   return reply({error:"خطای سرور: " + (err?.message || String(err))},500,headers);
   }
  }
 };
