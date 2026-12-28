@@ -1,138 +1,136 @@
 
-const express = require("express");
-const multer = require("multer");
+const MAX_FILE_SIZE = 10 * 1024 * 1024;
 
-const app = express();
-const PORT = process.env.PORT || 3000;
-
-const BOT_TOKEN = process.env.BOT_TOKEN;
-const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID;
-
-app.use(express.json());
-
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 }
-});
-
-app.get("/", (req, res) => {
-  res.send("ZarPaisa Server is running!");
-});
-
-app.get("/health", (req, res) => {
-  res.json({ status: "ok" });
-});
-
-// دریافت شناسه چت مدیر از پیام تلگرام
-async function telegramListener() {
-  if (!BOT_TOKEN) {
-    console.log("BOT_TOKEN is not configured");
-    return;
-  }
-
-  let offset = 0;
-
-  while (true) {
-    try {
-      const response = await fetch(
-        `https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?offset=${offset}&timeout=25`
-      );
-
-      const data = await response.json();
-
-      if (data.ok && data.result) {
-        for (const update of data.result) {
-          offset = update.update_id + 1;
-
-          const message = update.message;
-          if (!message || !message.chat) continue;
-
-          if (
-            message.chat.type === "private" &&
-            message.text === "/start"
-          ) {
-            console.log("Telegram chat ID:", message.chat.id);
-
-            await fetch(
-              `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`,
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  chat_id: message.chat.id,
-                  text: "ربات زرپیسه فعال است."
-                })
-              }
-            );
-          }
-        }
-      }
-    } catch (error) {
-      console.log("Telegram connection error:", error.message);
-      await new Promise(resolve => setTimeout(resolve, 5000));
+async function telegram(env, method, body) {
+  const response = await fetch(
+    `https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`,
+    {
+      method: "POST",
+      body: body instanceof FormData ? body : JSON.stringify(body),
+      headers: body instanceof FormData
+        ? {}
+        : { "Content-Type": "application/json" }
     }
-  }
+  );
+
+  return response.json();
 }
 
-// ارسال فایل سایت به تلگرام مدیر
-app.post("/upload", upload.single("file"), async (req, res) => {
-  try {
-    if (!BOT_TOKEN || !ADMIN_CHAT_ID) {
-      return res.status(500).json({
-        error: "Telegram settings are incomplete"
-      });
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/" && request.method === "GET") {
+      return new Response("ZarPaisa Server is running!");
     }
 
-    if (!req.file) {
-      return res.status(400).json({
-        error: "No file received"
-      });
+    if (url.pathname === "/health" && request.method === "GET") {
+      return Response.json({ status: "ok" });
     }
 
-    const form = new FormData();
-
-    form.append("chat_id", ADMIN_CHAT_ID);
-    form.append(
-      "document",
-      new Blob([req.file.buffer], {
-        type: req.file.mimetype
-      }),
-      req.file.originalname
-    );
-
-    form.append("caption", "فایل جدید از سایت زرپیسه");
-
-    const telegramResponse = await fetch(
-      `https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`,
-      {
-        method: "POST",
-        body: form
+    // Telegram webhook
+    if (url.pathname === "/telegram" && request.method === "POST") {
+      if (
+        env.WEBHOOK_SECRET &&
+        request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+          !== env.WEBHOOK_SECRET
+      ) {
+        return new Response("Unauthorized", { status: 401 });
       }
-    );
 
-    const result = await telegramResponse.json();
+      const update = await request.json();
+      const message = update.message;
 
-    if (!result.ok) {
-      console.error("Telegram rejected upload:", result.description);
-      return res.status(502).json({
-        error: "Telegram could not receive the file"
-      });
+      if (
+        message?.chat?.type === "private" &&
+        message.text === "/start"
+      ) {
+        await telegram(env, "sendMessage", {
+          chat_id: message.chat.id,
+          text:
+            "ربات زرپیسه فعال است.\n" +
+            "شناسه چت شما: " + message.chat.id
+        });
+      }
+
+      return Response.json({ ok: true });
     }
 
-    res.json({
-      success: true,
-      message: "File sent successfully"
-    });
+    // Upload file to Telegram admin
+    if (url.pathname === "/upload" && request.method === "POST") {
+      if (!env.BOT_TOKEN || !env.ADMIN_CHAT_ID) {
+        return Response.json(
+          { error: "Telegram settings are incomplete" },
+          { status: 500 }
+        );
+      }
 
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({
-      error: "Upload failed"
-    });
+      if (
+        env.UPLOAD_SECRET &&
+        request.headers.get("X-Upload-Secret") !== env.UPLOAD_SECRET
+      ) {
+        return Response.json(
+          { error: "Unauthorized" },
+          { status: 401 }
+        );
+      }
+
+      try {
+        const form = await request.formData();
+        const file = form.get("file");
+
+        if (!file || typeof file === "string") {
+          return Response.json(
+            { error: "No file received" },
+            { status: 400 }
+          );
+        }
+
+        if (file.size > MAX_FILE_SIZE) {
+          return Response.json(
+            { error: "File is larger than 10 MB" },
+            { status: 413 }
+          );
+        }
+
+        const telegramForm = new FormData();
+        telegramForm.append("chat_id", env.ADMIN_CHAT_ID);
+        telegramForm.append(
+          "document",
+          file,
+          file.name || "upload"
+        );
+        telegramForm.append(
+          "caption",
+          "فایل جدید از سایت زرپیسه"
+        );
+
+        const result = await telegram(
+          env,
+          "sendDocument",
+          telegramForm
+        );
+
+        if (!result.ok) {
+          return Response.json(
+            { error: "Telegram could not receive the file" },
+            { status: 502 }
+          );
+        }
+
+        return Response.json({
+          success: true,
+          message: "File sent successfully"
+        });
+
+      } catch (error) {
+        return Response.json(
+          { error: "Upload failed" },
+          { status: 500 }
+        );
+      }
+    }
+
+    return new Response("Not Found", { status: 404 });
   }
-});
-
-app.listen(PORT, () => {
-  console.log(`ZarPaisa server running on port ${PORT}`);
-  telegramListener();
-});
+};
